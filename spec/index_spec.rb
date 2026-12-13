@@ -5,13 +5,15 @@ RSpec.describe PgHaMigrations::Index do
     let(:parent_table) { PgHaMigrations::Table.new("events", "public") }
     let(:child_table) { PgHaMigrations::Table.new("events_child", "public") }
 
-    it "generates stable, distinct names for sibling partitions" do
+    it "generates stable, distinct names for partitions and subpartitions" do
       parent_index = described_class.new("custom_idx", parent_table)
       first = described_class.from_table_and_parent_index(child_table, parent_index)
       sibling = PgHaMigrations::Table.new("events_other", "public")
+      grandchild = PgHaMigrations::Table.new("events_grandchild", "public")
 
-      expect(first.name).to match(/\Acustom_idx_[0-9a-f]{10}\z/)
-      expect(described_class.from_table_and_parent_index(child_table, parent_index).name).to eq(first.name)
+      # Resuming a migration must keep finding indexes created by older versions.
+      expect(first.name).to eq("custom_idx_f16255ccea")
+      expect(described_class.from_table_and_parent_index(grandchild, first).name).to eq("custom_idx_f16255ccea_a4c3414106")
       expect(described_class.from_table_and_parent_index(sibling, parent_index).name).not_to eq(first.name)
     end
 

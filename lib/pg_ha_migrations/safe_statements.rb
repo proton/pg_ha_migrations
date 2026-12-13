@@ -271,6 +271,8 @@ module PgHaMigrations::SafeStatements
       raise PgHaMigrations::InvalidMigrationError, "Removing an index concurrently is not supported on Postgres 9.1 databases"
     end
 
+    table = proper_table_name(table, table_name_options)
+
     # Resolve the index on the requested table, not an equally named index in
     # another schema. A missing table also means the index does not exist.
     index = connection.select_one(<<~SQL)
@@ -297,8 +299,11 @@ module PgHaMigrations::SafeStatements
     qualified_table = PgHaMigrations::Table.new(index["table_name"], index["schema"]).fully_qualified_name
     # Preserve Rails' optional column checks without reparsing the literal index
     # name as schema.index (which breaks names containing dots or quotes).
-    return if options[:if_exists] && !connection.index_exists?(qualified_table, nil, **options)
-    connection.send(:index_name_for_remove, qualified_table, nil, options.merge(:algorithm => :concurrently))
+    if options[:if_exists]
+      return unless connection.index_exists?(qualified_table, nil, **options)
+    else
+      connection.send(:index_name_for_remove, qualified_table, nil, options.merge(:algorithm => :concurrently))
+    end
 
     say "Preparing to drop index #{options[:name]} which is #{index['size']} on disk..."
     qualified_index = PgHaMigrations::Relation.new(index["index_name"], index["schema"]).fully_qualified_name

@@ -2294,6 +2294,53 @@ RSpec.describe PgHaMigrations::SafeStatements do
           expect(ActiveRecord::Base.connection.indexes("foos")).to be_empty
         end
 
+        [false, true].each do |if_exists|
+          it "resolves the configured table name suffix (if_exists: #{if_exists})" do
+            connection = ActiveRecord::Base.connection
+            connection.execute(<<~SQL)
+              CREATE TABLE foos_archive (bar text);
+              CREATE INDEX index_foos_on_bar ON foos_archive(bar);
+            SQL
+            allow(ActiveRecord::Base).to receive(:table_name_suffix).and_return("_archive")
+
+            test_migration = Class.new(migration_klass) do
+              class_attribute :if_exists
+              self.if_exists = if_exists
+
+              def up
+                safe_remove_concurrent_index :foos, name: "index_foos_on_bar", if_exists: if_exists
+              end
+            end
+            test_migration.suppress_messages { test_migration.migrate(:up) }
+
+            expect(connection.indexes("foos_archive")).to be_empty
+          end
+
+          it "resolves the supplied model's table name (if_exists: #{if_exists})" do
+            connection = ActiveRecord::Base.connection
+            connection.execute(<<~SQL)
+              CREATE TABLE foos (bar text);
+              CREATE INDEX index_foos_on_bar ON foos(bar);
+            SQL
+            foo_class = Class.new(ActiveRecord::Base) do
+              self.table_name = "foos"
+            end
+
+            test_migration = Class.new(migration_klass) do
+              class_attribute :foo_class, :if_exists
+              self.foo_class = foo_class
+              self.if_exists = if_exists
+
+              def up
+                safe_remove_concurrent_index foo_class, name: "index_foos_on_bar", if_exists: if_exists
+              end
+            end
+            test_migration.suppress_messages { test_migration.migrate(:up) }
+
+            expect(connection.indexes("foos")).to be_empty
+          end
+        end
+
         ["index_foos_on_bar", "custom.idx", 'custom"idx'].each do |index_name|
           it "removes an index outside the search path (#{index_name.inspect})" do
             connection = ActiveRecord::Base.connection
