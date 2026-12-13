@@ -293,7 +293,14 @@ to sub-partitions; omitting `name:` preserves the default table-and-column names
 
 When resuming with `if_not_exists: true`, indexes already attached to the parent are
 reused, including indexes created with older naming rules. Unattached indexes with
-legacy names are left untouched; they may have a different definition.
+legacy names are left untouched; they may have a different definition. Resuming a
+build started with an older version can therefore rebuild indexes under new names,
+requiring additional time and disk space. Review the old unattached indexes and
+remove them separately once they are no longer needed.
+
+Existing indexes are not renamed. Replaying migrations on a new database with this
+version creates the new child names for calls with `name:`. Update later migrations
+or scripts that refer to the old generated child names before replaying that history.
 
 ```ruby
 safe_add_concurrent_partitioned_index :partitioned_table, :column,
