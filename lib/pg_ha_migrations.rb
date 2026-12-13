@@ -131,6 +131,7 @@ require "pg_ha_migrations/railtie"
 require "pg_ha_migrations/hacks/disable_ddl_transaction"
 require "pg_ha_migrations/hacks/cleanup_unnecessary_output"
 require "pg_ha_migrations/hacks/add_index_on_only"
+require "pg_ha_migrations/hacks/remove_index_with_literal_name"
 
 module PgHaMigrations::AutoIncluder
   def inherited(klass)

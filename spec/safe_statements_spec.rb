@@ -2294,6 +2294,206 @@ RSpec.describe PgHaMigrations::SafeStatements do
           expect(ActiveRecord::Base.connection.indexes("foos")).to be_empty
         end
 
+        [["index_foos_on_bar", false], ["custom.idx", true], ['custom"idx', false]].each do |index_name, if_exists|
+          it "honors a migration strategy that rejects index removal (#{index_name.inspect}, if_exists: #{if_exists})" do
+            connection = ActiveRecord::Base.connection
+            quoted_name = PG::Connection.quote_ident(index_name)
+            connection.execute(<<~SQL)
+              CREATE TABLE foos (bar text);
+              CREATE INDEX #{quoted_name} ON foos(bar);
+            SQL
+            qualified_name = connection.quote("public.#{quoted_name}")
+            original_oid = connection.select_value("SELECT #{qualified_name}::regclass::oid")
+
+            strategy = Class.new(ActiveRecord::Migration::DefaultStrategy) do
+              def remove_index(table_name, *)
+                raise "Index removal is disabled" if table_name == "foos"
+                super
+              end
+            end
+            allow(ActiveRecord).to receive(:migration_strategy).and_return(strategy)
+
+            test_migration = Class.new(migration_klass) do
+              class_attribute :index_name, :if_exists
+              self.index_name = index_name
+              self.if_exists = if_exists
+
+              def up
+                safe_remove_concurrent_index :foos, name: index_name, if_exists: if_exists
+              end
+            end
+
+            aggregate_failures do
+              expect do
+                test_migration.suppress_messages { test_migration.migrate(:up) }
+              end.to raise_error(RuntimeError, "Index removal is disabled")
+              expect(connection.select_value("SELECT to_regclass(#{qualified_name})::oid")).to eq(original_oid)
+            end
+          end
+
+          it "delegates removal once through the migration strategy (#{index_name.inspect}, if_exists: #{!if_exists})" do
+            connection = ActiveRecord::Base.connection
+            quoted_name = PG::Connection.quote_ident(index_name)
+            connection.execute(<<~SQL)
+              CREATE SCHEMA partman;
+              CREATE TABLE partman.foos (bar text);
+              CREATE INDEX #{quoted_name} ON partman.foos(bar);
+              CREATE TABLE foos (bar text);
+              CREATE INDEX #{quoted_name} ON foos(bar);
+            SQL
+            unrelated_index = connection.quote("public.#{quoted_name}")
+            unrelated_oid = connection.select_value("SELECT #{unrelated_index}::regclass::oid")
+
+            strategy = Class.new(ActiveRecord::Migration::DefaultStrategy) do
+              class_attribute :calls, default: []
+
+              def remove_index(table_name, column_name = nil, **options)
+                calls << [table_name, options.dup]
+                super(table_name.to_s, column_name, **options.merge(name: options[:name].to_s))
+              end
+            end
+            allow(ActiveRecord).to receive(:migration_strategy).and_return(strategy)
+
+            test_migration = Class.new(migration_klass) do
+              class_attribute :index_name, :if_exists
+              self.index_name = index_name
+              self.if_exists = !if_exists
+
+              def up
+                safe_remove_concurrent_index "partman.foos", name: index_name, if_exists: if_exists
+              end
+            end
+            test_migration.suppress_messages { test_migration.migrate(:up) }
+            recorded_calls = strategy.calls.map do |table_name, options|
+              [connection.quote_table_name(table_name), options[:name].to_s, options[:algorithm], options[:if_exists]]
+            end
+
+            aggregate_failures do
+              expect(recorded_calls).to eq([['"partman"."foos"', index_name, :concurrently, !if_exists]])
+              expect(connection.indexes("partman.foos")).to be_empty
+              expect(connection.select_value("SELECT #{unrelated_index}::regclass::oid")).to eq(unrelated_oid)
+            end
+          end
+        end
+
+        it "preserves a symbol index name for the migration strategy" do
+          connection = ActiveRecord::Base.connection
+          connection.execute(<<~SQL)
+            CREATE TABLE foos (bar text);
+            CREATE INDEX index_foos_on_bar ON foos(bar);
+          SQL
+          original_oid = connection.select_value("SELECT 'public.index_foos_on_bar'::regclass::oid")
+
+          strategy = Class.new(ActiveRecord::Migration::DefaultStrategy) do
+            def remove_index(table_name, column_name = nil, **options)
+              raise "Index removal is disabled" if options[:name] == :index_foos_on_bar
+              super
+            end
+          end
+          allow(ActiveRecord).to receive(:migration_strategy).and_return(strategy)
+
+          test_migration = Class.new(migration_klass) do
+            def up
+              safe_remove_concurrent_index :foos, name: :index_foos_on_bar
+            end
+          end
+
+          aggregate_failures do
+            expect do
+              test_migration.suppress_messages { test_migration.migrate(:up) }
+            end.to raise_error(RuntimeError, "Index removal is disabled")
+            expect(connection.select_value("SELECT to_regclass('public.index_foos_on_bar')::oid")).to eq(original_oid)
+          end
+        end
+
+        it "honors a migration strategy that redirects index removal to another table" do
+          connection = ActiveRecord::Base.connection
+          connection.execute(<<~SQL)
+            CREATE TABLE foos (bar text);
+            CREATE INDEX shared_idx ON foos(bar);
+            CREATE SCHEMA partman;
+            CREATE TABLE partman.foos (bar text);
+            CREATE INDEX shared_idx ON partman.foos(bar);
+          SQL
+          original_oid = connection.select_value("SELECT 'public.shared_idx'::regclass::oid")
+
+          strategy = Class.new(ActiveRecord::Migration::DefaultStrategy) do
+            def remove_index(table_name, column_name = nil, **options)
+              table_name.replace("partman.foos")
+              super
+            end
+          end
+          allow(ActiveRecord).to receive(:migration_strategy).and_return(strategy)
+
+          test_migration = Class.new(migration_klass) do
+            def up
+              safe_remove_concurrent_index :foos, name: "shared_idx"
+            end
+          end
+          test_migration.suppress_messages { test_migration.migrate(:up) }
+
+          aggregate_failures do
+            expect(connection.indexes("partman.foos")).to be_empty
+            expect(connection.select_value("SELECT 'public.shared_idx'::regclass::oid")).to eq(original_oid)
+          end
+        end
+
+        it "honors a migration strategy that supplies a schema-qualified index name" do
+          connection = ActiveRecord::Base.connection
+          connection.execute(<<~SQL)
+            CREATE TABLE foos (bar text);
+            CREATE INDEX source_idx ON foos(bar);
+            CREATE SCHEMA partman;
+            CREATE TABLE partman.foos (bar text);
+            CREATE INDEX redirected_idx ON partman.foos(bar);
+          SQL
+          original_oid = connection.select_value("SELECT 'public.source_idx'::regclass::oid")
+
+          strategy = Class.new(ActiveRecord::Migration::DefaultStrategy) do
+            def remove_index(table_name, column_name = nil, **options)
+              super(table_name, column_name, **options.merge(name: "partman.redirected_idx"))
+            end
+          end
+          allow(ActiveRecord).to receive(:migration_strategy).and_return(strategy)
+
+          test_migration = Class.new(migration_klass) do
+            def up
+              safe_remove_concurrent_index :foos, name: "source_idx"
+            end
+          end
+          test_migration.suppress_messages { test_migration.migrate(:up) }
+
+          aggregate_failures do
+            expect(connection.indexes("partman.foos")).to be_empty
+            expect(connection.select_value("SELECT 'public.source_idx'::regclass::oid")).to eq(original_oid)
+          end
+        end
+
+        it "removes an index from a search path schema containing a double quote" do
+          connection = ActiveRecord::Base.connection
+          original_search_path = connection.schema_search_path
+          quoted_schema = PG::Connection.quote_ident('custom"schema')
+          connection.execute(<<~SQL)
+            CREATE SCHEMA #{quoted_schema};
+            CREATE TABLE #{quoted_schema}.foos (bar text);
+            CREATE INDEX index_foos_on_bar ON #{quoted_schema}.foos(bar);
+          SQL
+          connection.schema_search_path = "#{quoted_schema}, public"
+
+          test_migration = Class.new(migration_klass) do
+            def up
+              safe_remove_concurrent_index :foos, name: "index_foos_on_bar"
+            end
+          end
+          test_migration.suppress_messages { test_migration.migrate(:up) }
+
+          qualified_name = connection.quote("#{quoted_schema}.index_foos_on_bar")
+          expect(connection.select_value("SELECT to_regclass(#{qualified_name})")).to be_nil
+        ensure
+          connection.schema_search_path = original_search_path
+          connection.execute("DROP SCHEMA IF EXISTS #{quoted_schema} CASCADE")
+        end
+
         [false, true].each do |if_exists|
           it "resolves the configured table name suffix (if_exists: #{if_exists})" do
             connection = ActiveRecord::Base.connection
