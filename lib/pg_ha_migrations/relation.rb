@@ -171,7 +171,9 @@ module PgHaMigrations
       # have partitions in the same schema without colliding.
       hash_input = [parent_index.fully_qualified_name, table.fully_qualified_name].join("\0")
       suffix = "_#{OpenSSL::Digest::SHA256.hexdigest(hash_input).first(10)}"
-      prefix = parent_index.name.to_s.byteslice(0, MAX_NAME_SIZE - suffix.bytesize).scrub("")
+      # Keep the display prefix unambiguous to Rails' index-name parser.
+      prefix = parent_index.name.to_s.tr('."', "__")
+      prefix = prefix.byteslice(0, MAX_NAME_SIZE - suffix.bytesize).scrub("")
 
       new("#{prefix}#{suffix}", table)
     end

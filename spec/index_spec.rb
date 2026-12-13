@@ -26,6 +26,16 @@ RSpec.describe PgHaMigrations::Index do
       )
     end
 
+    it "normalizes dots and quotes without merging distinct parent names" do
+      names = ["custom.idx", 'custom"idx', "custom_idx"].map do |name|
+        parent_index = described_class.new(name, parent_table)
+        described_class.from_table_and_parent_index(child_table, parent_index).name
+      end
+
+      expect(names).to all(match(/\Acustom_idx_[0-9a-f]{10}\z/))
+      expect(names.uniq.size).to eq(3)
+    end
+
     it "distinguishes long custom names even when their visible prefixes match" do
       names = %w[a b].map do |ending|
         parent_index = described_class.new("x" * 62 + ending, parent_table)

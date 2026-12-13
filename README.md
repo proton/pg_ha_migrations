@@ -264,9 +264,6 @@ safe_add_concurrent_index :table, [:column1, :column2], name: "index_name", usin
 
 Safely remove an index. Migrations that contain this statement must also include `disable_ddl_transaction!`.
 
-The index must belong to the supplied table. Use a schema-qualified table name to
-select a schema; `name:` is the literal index name, including any dots or quotes.
-
 ```ruby
 safe_remove_concurrent_index :table, :name => :index_name
 ```
@@ -289,10 +286,14 @@ safe_add_concurrent_partitioned_index :partitioned_table, :column
 
 Add an index with a custom name when the parent table contains sub-partitions.
 With `name:`, child index names are derived from the parent index name and a deterministic
-hash of the schema-qualified parent index and child table names. This allows multiple
-indexes on the same columns with different names and predicates. Names are truncated
-as needed to fit PostgreSQL's 63-byte limit. The same naming rule applies recursively
-to sub-partitions; omitting `name:` preserves the default table-and-column names.
+hash of the schema-qualified parent index and child table names. Dots and double
+quotes in the child name's visible prefix are replaced with underscores so Rails
+does not interpret them as schema syntax. The hash still uses the original names,
+so names such as `custom.idx` and `custom_idx` produce distinct child indexes.
+This allows multiple indexes on the same columns with different names and predicates.
+Names are truncated as needed to fit PostgreSQL's 63-byte limit. The same naming
+rule applies recursively to sub-partitions; omitting `name:` preserves the default
+table-and-column names.
 
 When resuming with `if_not_exists: true`, indexes already attached to the parent are
 reused, including indexes created with older naming rules. Unattached indexes with

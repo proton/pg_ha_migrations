@@ -271,23 +271,11 @@ module PgHaMigrations::SafeStatements
       raise PgHaMigrations::InvalidMigrationError, "Removing an index concurrently is not supported on Postgres 9.1 databases"
     end
 
-    table = proper_table_name(table, table_name_options)
+    index_exists = select_value(
+      "SELECT EXISTS(SELECT 1 FROM pg_class WHERE relname = #{connection.quote(options[:name].to_s)} AND relkind = 'i')"
+    )
 
-    # Resolve the index on the requested table, not an equally named index in
-    # another schema. A missing table also means the index does not exist.
-    index = connection.select_one(<<~SQL)
-      SELECT pg_namespace.nspname AS schema,
-        indexed_table.relname AS table_name, pg_size_pretty(pg_relation_size(pg_class.oid)) AS size
-      FROM pg_class
-        JOIN pg_namespace ON pg_namespace.oid = pg_class.relnamespace
-        JOIN pg_index ON pg_index.indexrelid = pg_class.oid
-        JOIN pg_class indexed_table ON indexed_table.oid = pg_index.indrelid
-      WHERE pg_index.indrelid = to_regclass(#{connection.quote(connection.quote_table_name(table))})
-        AND pg_class.relname = #{connection.quote(options[:name].to_s)}
-        AND pg_class.relkind = 'i'
-    SQL
-
-    unless index
+    unless index_exists
       if options[:if_exists]
         say "Index #{options[:name]} does not exist, skipping removal"
         return
@@ -296,16 +284,9 @@ module PgHaMigrations::SafeStatements
       end
     end
 
-    say "Preparing to drop index #{options[:name]} which is #{index['size']} on disk..."
-    resolved_table = PgHaMigrations::Table.new(index["table_name"], index["schema"])
-    removal_table = PgHaMigrations::IndexRemovalTable.new(table, options[:name].to_s, resolved_table)
-    # Keep Rails' normalized table argument and original options for strategies.
-    # The table string carries the resolved target for literal quoting below them.
-    execution_strategy.remove_index(
-      removal_table,
-      nil,
-      **options.merge(algorithm: :concurrently)
-    )
+    index_size = select_value("SELECT pg_size_pretty(pg_relation_size(#{connection.quote(options[:name].to_s)}))")
+    say "Preparing to drop index #{options[:name]} which is #{index_size} on disk..."
+    unsafe_remove_index(table, **options.merge(:algorithm => :concurrently))
   end
 
   def safe_add_concurrent_partitioned_index(
@@ -368,7 +349,8 @@ module PgHaMigrations::SafeStatements
     # indexes must be preserved and cannot be dropped concurrently.
     if if_not_exists && child_indexes.present?
       quoted_child_indexes = child_indexes.map do |child_index|
-        "(#{connection.quote(child_index.schema)}, #{connection.quote(child_index.name)})"
+        identifiers = [child_index.schema, child_index.name, child_index.table.name]
+        "(#{identifiers.map { |identifier| connection.quote(identifier) }.join(', ')})"
       end.join(", ")
 
       invalid_child_indexes = connection.select_rows(<<~SQL)
@@ -376,14 +358,15 @@ module PgHaMigrations::SafeStatements
         FROM pg_index
           JOIN pg_class ON pg_class.oid = pg_index.indexrelid
           JOIN pg_namespace ON pg_namespace.oid = pg_class.relnamespace
+          JOIN pg_class indexed_table ON indexed_table.oid = pg_index.indrelid
         WHERE NOT pg_index.indisvalid
           AND pg_class.relkind = 'i'
-          AND (pg_namespace.nspname, pg_class.relname) IN (#{quoted_child_indexes})
+          AND (pg_namespace.nspname, pg_class.relname, indexed_table.relname) IN (#{quoted_child_indexes})
           AND NOT EXISTS (SELECT 1 FROM pg_inherits WHERE inhrelid = pg_class.oid)
       SQL
 
       child_indexes.select { |index| invalid_child_indexes.include?([index.schema, index.name]) }.each do |child_index|
-        safe_remove_concurrent_index(child_index.table.fully_qualified_name, name: child_index.name)
+        unsafe_remove_index(child_index.table.fully_qualified_name, name: child_index.name, algorithm: :concurrently)
       end
     end
 
