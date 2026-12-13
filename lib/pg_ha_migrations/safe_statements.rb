@@ -274,7 +274,8 @@ module PgHaMigrations::SafeStatements
     # Resolve the index on the requested table, not an equally named index in
     # another schema. A missing table also means the index does not exist.
     index = connection.select_one(<<~SQL)
-      SELECT pg_class.oid, pg_namespace.nspname AS schema, indexed_table.relname AS table_name
+      SELECT pg_class.relname AS index_name, pg_namespace.nspname AS schema,
+        indexed_table.relname AS table_name, pg_size_pretty(pg_relation_size(pg_class.oid)) AS size
       FROM pg_class
         JOIN pg_namespace ON pg_namespace.oid = pg_class.relnamespace
         JOIN pg_index ON pg_index.indexrelid = pg_class.oid
@@ -293,10 +294,15 @@ module PgHaMigrations::SafeStatements
       end
     end
 
-    index_size = select_value("SELECT pg_size_pretty(pg_relation_size(#{connection.quote(index['oid'])}::oid))")
-    say "Preparing to drop index #{options[:name]} which is #{index_size} on disk..."
     qualified_table = PgHaMigrations::Table.new(index["table_name"], index["schema"]).fully_qualified_name
-    unsafe_remove_index(qualified_table, **options.merge(:algorithm => :concurrently))
+    # Preserve Rails' optional column checks without reparsing the literal index
+    # name as schema.index (which breaks names containing dots or quotes).
+    return if options[:if_exists] && !connection.index_exists?(qualified_table, nil, **options)
+    connection.send(:index_name_for_remove, qualified_table, nil, options.merge(:algorithm => :concurrently))
+
+    say "Preparing to drop index #{options[:name]} which is #{index['size']} on disk..."
+    qualified_index = PgHaMigrations::Relation.new(index["index_name"], index["schema"]).fully_qualified_name
+    raw_execute "DROP INDEX CONCURRENTLY #{'IF EXISTS ' if options[:if_exists]}#{qualified_index}"
   end
 
   def safe_add_concurrent_partitioned_index(

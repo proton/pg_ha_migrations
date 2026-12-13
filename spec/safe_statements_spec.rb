@@ -1834,36 +1834,41 @@ RSpec.describe PgHaMigrations::SafeStatements do
           end
         end
 
-        it "rebuilds an invalid custom child index outside the search path" do
-          TestHelpers.create_range_partitioned_table(:foos3, migration_klass)
-          connection = ActiveRecord::Base.connection
-          connection.execute(<<~SQL)
-            CREATE TABLE partman.foos3_child PARTITION OF foos3 DEFAULT;
-            CREATE INDEX custom_idx ON ONLY foos3(updated_at);
-          SQL
-          parent_index = PgHaMigrations::Index.new("custom_idx", PgHaMigrations::Table.from_table_name(:foos3))
-          child_index = PgHaMigrations::Index.from_table_and_parent_index(
-            PgHaMigrations::Table.from_table_name("partman.foos3_child"), parent_index
-          )
-          connection.execute(<<~SQL)
-            CREATE INDEX #{connection.quote_column_name(child_index.name)} ON partman.foos3_child(updated_at);
-            UPDATE pg_index SET indisvalid = false
-              WHERE indexrelid = #{connection.quote(child_index.fully_qualified_name)}::regclass;
-          SQL
-          original_oid = connection.select_value("SELECT #{connection.quote(child_index.fully_qualified_name)}::regclass::oid")
+        ["custom_idx", "custom.idx", 'custom"idx'].each do |index_name|
+          it "rebuilds an invalid custom child index outside the search path (#{index_name.inspect})" do
+            TestHelpers.create_range_partitioned_table(:foos3, migration_klass)
+            connection = ActiveRecord::Base.connection
+            connection.execute(<<~SQL)
+              CREATE TABLE partman.foos3_child PARTITION OF foos3 DEFAULT;
+              CREATE INDEX #{PG::Connection.quote_ident(index_name)} ON ONLY foos3(updated_at);
+            SQL
+            parent_index = PgHaMigrations::Index.new(index_name, PgHaMigrations::Table.from_table_name(:foos3))
+            child_index = PgHaMigrations::Index.from_table_and_parent_index(
+              PgHaMigrations::Table.from_table_name("partman.foos3_child"), parent_index
+            )
+            connection.execute(<<~SQL)
+              CREATE INDEX #{connection.quote_column_name(child_index.name)} ON partman.foos3_child(updated_at);
+              UPDATE pg_index SET indisvalid = false
+                WHERE indexrelid = #{connection.quote(child_index.fully_qualified_name)}::regclass;
+            SQL
+            original_oid = connection.select_value("SELECT #{connection.quote(child_index.fully_qualified_name)}::regclass::oid")
 
-          test_migration = Class.new(migration_klass) do
-            def up
-              safe_add_concurrent_partitioned_index :foos3, :updated_at, name: "custom_idx", if_not_exists: true
+            test_migration = Class.new(migration_klass) do
+              class_attribute :index_name
+              self.index_name = index_name
+
+              def up
+                safe_add_concurrent_partitioned_index :foos3, :updated_at, name: index_name, if_not_exists: true
+              end
             end
-          end
-          test_migration.suppress_messages { test_migration.migrate(:up) }
+            test_migration.suppress_messages { test_migration.migrate(:up) }
 
-          aggregate_failures do
-            expect(parent_index).to be_valid
-            expect(child_index).to be_valid
-            expect(connection.select_value("SELECT #{connection.quote(child_index.fully_qualified_name)}::regclass::oid")).not_to eq(original_oid)
-            expect(connection.indexes("partman.foos3_child").map(&:name)).to eq([child_index.name])
+            aggregate_failures do
+              expect(parent_index).to be_valid
+              expect(child_index).to be_valid
+              expect(connection.select_value("SELECT #{connection.quote(child_index.fully_qualified_name)}::regclass::oid")).not_to eq(original_oid)
+              expect(connection.indexes("partman.foos3_child").map(&:name)).to eq([child_index.name])
+            end
           end
         end
 
@@ -2289,22 +2294,35 @@ RSpec.describe PgHaMigrations::SafeStatements do
           expect(ActiveRecord::Base.connection.indexes("foos")).to be_empty
         end
 
-        it "removes an index outside the search path" do
-          connection = ActiveRecord::Base.connection
-          connection.execute(<<~SQL)
-            CREATE SCHEMA partman;
-            CREATE TABLE partman.foos (bar text);
-            CREATE INDEX index_foos_on_bar ON partman.foos(bar);
-          SQL
+        ["index_foos_on_bar", "custom.idx", 'custom"idx'].each do |index_name|
+          it "removes an index outside the search path (#{index_name.inspect})" do
+            connection = ActiveRecord::Base.connection
+            quoted_name = PG::Connection.quote_ident(index_name)
+            connection.execute(<<~SQL)
+              CREATE SCHEMA partman;
+              CREATE TABLE partman.foos (bar text);
+              CREATE INDEX #{quoted_name} ON partman.foos(bar);
+              CREATE TABLE unrelated (bar text);
+              CREATE INDEX #{quoted_name} ON unrelated(bar);
+            SQL
+            unrelated_index = connection.quote("public.#{quoted_name}")
+            unrelated_oid = connection.select_value("SELECT #{unrelated_index}::regclass::oid")
 
-          test_migration = Class.new(migration_klass) do
-            def up
-              safe_remove_concurrent_index "partman.foos", name: "index_foos_on_bar"
+            test_migration = Class.new(migration_klass) do
+              class_attribute :index_name
+              self.index_name = index_name
+
+              def up
+                safe_remove_concurrent_index "partman.foos", name: index_name
+              end
+            end
+            test_migration.suppress_messages { test_migration.migrate(:up) }
+
+            aggregate_failures do
+              expect(connection.indexes("partman.foos")).to be_empty
+              expect(connection.select_value("SELECT #{unrelated_index}::regclass::oid")).to eq(unrelated_oid)
             end
           end
-          test_migration.suppress_messages { test_migration.migrate(:up) }
-
-          expect(connection.indexes("partman.foos")).to be_empty
         end
 
         it "skips removal when the table is missing and if_exists is true" do
@@ -2313,7 +2331,8 @@ RSpec.describe PgHaMigrations::SafeStatements do
               safe_remove_concurrent_index :missing_table, name: "missing_index", if_exists: true
             end
           end.new
-          expect(test_migration).not_to receive(:unsafe_remove_index)
+          allow(ActiveRecord::Base.connection).to receive(:execute).and_call_original
+          expect(ActiveRecord::Base.connection).not_to receive(:execute).with(/\ADROP INDEX\b/)
 
           expect do
             test_migration.migrate(:up)
@@ -2367,7 +2386,8 @@ RSpec.describe PgHaMigrations::SafeStatements do
                 safe_remove_concurrent_index "partman.foos", name: "index_foos_on_bar", if_exists: if_exists
               end
             end.new
-            expect(test_migration).not_to receive(:unsafe_remove_index)
+            allow(connection).to receive(:execute).and_call_original
+            expect(connection).not_to receive(:execute).with(/\ADROP INDEX\b/)
 
             if if_exists
               expect do
@@ -2380,6 +2400,36 @@ RSpec.describe PgHaMigrations::SafeStatements do
             end
 
             expect(connection.select_value("SELECT 'public.index_foos_on_bar'::regclass::oid")).to eq(unrelated_oid)
+          end
+        end
+
+        [false, true].each do |if_exists|
+          it "preserves a named index when the supplied column does not match (if_exists: #{if_exists})" do
+            connection = ActiveRecord::Base.connection
+            connection.execute(<<~SQL)
+              CREATE TABLE foos (bar text, baz text);
+              CREATE INDEX index_foos_on_bar ON foos(bar);
+            SQL
+            original_oid = connection.select_value("SELECT 'index_foos_on_bar'::regclass::oid")
+
+            test_migration = Class.new(migration_klass) do
+              class_attribute :if_exists
+              self.if_exists = if_exists
+
+              def up
+                safe_remove_concurrent_index :foos, name: "index_foos_on_bar", column: :baz, if_exists: if_exists
+              end
+            end
+
+            if if_exists
+              test_migration.suppress_messages { test_migration.migrate(:up) }
+            else
+              expect do
+                test_migration.suppress_messages { test_migration.migrate(:up) }
+              end.to raise_error(ArgumentError, /No indexes found/)
+            end
+
+            expect(connection.select_value("SELECT 'index_foos_on_bar'::regclass::oid")).to eq(original_oid)
           end
         end
 

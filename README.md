@@ -264,6 +264,9 @@ safe_add_concurrent_index :table, [:column1, :column2], name: "index_name", usin
 
 Safely remove an index. Migrations that contain this statement must also include `disable_ddl_transaction!`.
 
+The index must belong to the supplied table. Use a schema-qualified table name to
+select a schema; `name:` is the literal index name, including any dots or quotes.
+
 ```ruby
 safe_remove_concurrent_index :table, :name => :index_name
 ```
